@@ -3,6 +3,9 @@ import email
 import imaplib
 import os
 import re
+import shutil
+import subprocess
+import sys
 import time
 import urllib.parse
 from email.header import decode_header
@@ -19,6 +22,20 @@ PROFILE_DIR = BASE_DIR / "chrome_profile"
 
 if DEFAULT_ENV_PATH.exists():
     load_dotenv(DEFAULT_ENV_PATH, override=True)
+
+
+def _find_chromium_executable() -> str | None:
+    """Finds system Chromium on Streamlit Cloud / Linux, or installs Playwright Chromium if missing."""
+    for candidate in ("chromium", "chromium-browser", "google-chrome"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+
+    for hardcoded in ("/usr/bin/chromium", "/usr/bin/chromium-browser"):
+        if os.path.exists(hardcoded):
+            return hardcoded
+
+    return None
 
 
 def decode_mime_words(value: str) -> str:
@@ -148,18 +165,35 @@ def refresh_breeze_session() -> str:
         + urllib.parse.quote_plus(api_key)
     )
     captured_token = None
+    chromium_path = _find_chromium_executable()
+
+    # Fallback: if no system chromium exists (e.g. packages.txt not applied yet), install Playwright's chromium
+    if not chromium_path:
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "playwright", "install", "chromium"],
+                check=False,
+                timeout=180,
+            )
+        except Exception:
+            pass
+
+    launch_options = {
+        "user_data_dir": str(PROFILE_DIR),
+        "headless": True,
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+        ],
+        "ignore_default_args": ["--enable-automation"],
+    }
+    if chromium_path:
+        launch_options["executable_path"] = chromium_path
 
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
-            headless=True,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-            ],
-            ignore_default_args=["--enable-automation"],
-        )
+        context = p.chromium.launch_persistent_context(**launch_options)
         page = context.pages[0] if context.pages else context.new_page()
         page.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
