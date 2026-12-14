@@ -3799,3 +3799,10 @@
 2026-12-14 19:15:36,525 - {'message': 'Stock EXIIND subscribed successfully'}
 2026-12-14 19:15:36,804 - {'message': 'Stock SWILIM subscribed successfully'}
 2026-12-14 19:22:17,110 - {'message': 'Stock ABB subscribed successfully'}
+2026-12-14 22:54:38,160 - {'message': 'Stock RELIND subscribed successfully'}
+2026-12-14 22:54:38,386 - {'message': 'Stock TCS subscribed successfully'}
+2026-12-14 22:54:38,554 - {'message': 'Stock HDFBAN subscribed successfully'}
+2026-12-14 22:54:38,776 - {'message': 'Stock TATMOT subscribed successfully'}
+2026-12-14 22:55:33,668 - {'message': 'Stock UNIBAN subscribed successfully'}
+2026-12-14 22:55:33,844 - {'message': 'Stock EXIIND subscribed successfully'}
+2026-12-14 22:55:34,114 - {'message': 'Stock SWILIM subscribed successfully'}

@@ -10,22 +10,39 @@ import pytz
 import streamlit as st
 from breeze_connect import BreezeConnect
 from dotenv import load_dotenv
+import importlib.util
 
-# Resolve exact project directories:
-# BASE_DIR      = .../Stock market project /app
-# PROJECT_ROOT  = .../Stock market project 
-# ICICI_API_DIR = .../Stock market project /icici_api
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
 ICICI_API_DIR = os.path.join(PROJECT_ROOT, "icici_api")
 
-if ICICI_API_DIR not in sys.path:
-    sys.path.insert(0, ICICI_API_DIR)
+for path_dir in (PROJECT_ROOT, ICICI_API_DIR):
+    if path_dir not in sys.path:
+        sys.path.insert(0, path_dir)
 
 from recommended_stocks import (
     get_todays_recommendations,
     load_nifty200_master,
 )
+
+# Load session_token.py explicitly from whichever project folder contains it
+_session_mod_path = next(
+    (
+        os.path.join(d, "session_token.py")
+        for d in (PROJECT_ROOT, ICICI_API_DIR, BASE_DIR)
+        if os.path.exists(os.path.join(d, "session_token.py"))
+    ),
+    None,
+)
+if _session_mod_path is None:
+    raise FileNotFoundError(
+        f"Could not find 'session_token.py' in {PROJECT_ROOT}, {ICICI_API_DIR}, or {BASE_DIR}"
+    )
+
+_spec = importlib.util.spec_from_file_location("breeze_session_mod", _session_mod_path)
+_session_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_session_mod)
+refresh_breeze_session = _session_mod.refresh_breeze_session
 
 PORTFOLIO_FILE = os.path.join(PROJECT_ROOT, "portfolio_state.json")
 CSV_FILE = os.path.join(PROJECT_ROOT, "nifty200_breeze_codes.csv")
@@ -35,6 +52,7 @@ load_dotenv(os.path.join(ICICI_API_DIR, ".env"), override=True)
 load_dotenv(os.path.join(BASE_DIR, ".env"), override=True)
 
 IST = pytz.timezone("Asia/Kolkata")
+TOKEN_REFRESH_HM = (8, 55)
 MARKET_OPEN = (9, 15)
 ANCHOR_945 = (9, 45)
 ENTRY_947 = (9, 47)
@@ -53,10 +71,19 @@ def load_csv_master() -> dict:
 
 
 def get_env_credentials() -> tuple[str, str, str]:
+    def _read(key: str) -> str:
+        val = os.getenv(key, "").strip()
+        if not val:
+            try:
+                val = str(st.secrets.get(key, "")).strip()
+            except Exception:
+                pass
+        return val
+
     return (
-        os.getenv("BREEZE_API_KEY", "").strip(),
-        os.getenv("BREEZE_API_SECRET", "").strip(),
-        os.getenv("BREEZE_SESSION_TOKEN", "").strip(),
+        _read("BREEZE_API_KEY"),
+        _read("BREEZE_API_SECRET"),
+        _read("BREEZE_SESSION_TOKEN"),
     )
 
 
@@ -74,7 +101,7 @@ def load_persisted_portfolio() -> dict:
         "last_eod_settled_date": "",
         "trade_date": "",
         "positions": [],
-        "history": [],  # [{"date": "2026-12-14", "trades": 3, "day_profit": 420.5, "cumulative_profit": 420.5}]
+        "history": [],
     }
     if os.path.exists(PORTFOLIO_FILE):
         try:
@@ -115,9 +142,12 @@ def create_empty_row(nse_symbol: str) -> dict:
 @st.cache_resource
 def get_shared_store():
     lock = threading.Lock()
+    _, _, initial_tok = get_env_credentials()
     state = {
         "breeze": None,
         "connected": False,
+        "session_token": initial_tok,
+        "token_synced_date": "",
         "status_msg": "Initializing connection...",
         "error": None,
         "last_tick_ist": None,
@@ -127,6 +157,10 @@ def get_shared_store():
         "subscribed_nse": set(),
         "live_data": {},
         "history_cache": {},
+        # Session Refresh State
+        "session_refreshing": False,
+        "session_refresh_msg": None,
+        "session_refresh_err": None,
         # Recommendation Engine State
         "rec_codes": list(INITIAL_STOCKS),
         "rec_details": {},
@@ -139,6 +173,66 @@ def get_shared_store():
     for sym in ["RELIANCE", "TCS", "HDFCBANK", "TMPV"]:
         state["live_data"][sym] = create_empty_row(sym)
     return lock, state
+
+
+def trigger_session_refresh(lock: threading.Lock, state: dict):
+    """Generates a new Breeze session token in memory and reconnects Breeze automatically."""
+    with lock:
+        if state["session_refreshing"]:
+            return
+        state["session_refreshing"] = True
+        state["session_refresh_err"] = None
+        state["session_refresh_msg"] = "Generating new Breeze session token..."
+
+    def refresh_worker():
+        try:
+            # Mirror Streamlit Cloud secrets into os.environ so refresh_breeze_session() can read them
+            for k in (
+                "BREEZE_API_KEY",
+                "BREEZE_API_SECRET",
+                "ICICI_USER_ID",
+                "ICICI_PASSWORD",
+                "ICICI_TOTP_SECRET",
+                "EMAIL_HOST",
+                "EMAIL_USER",
+                "EMAIL_APP_PASSWORD",
+            ):
+                if not os.getenv(k):
+                    try:
+                        val = st.secrets.get(k)
+                        if val:
+                            os.environ[k] = str(val).strip()
+                    except Exception:
+                        pass
+
+            new_token = refresh_breeze_session()
+            os.environ["BREEZE_SESSION_TOKEN"] = new_token
+            now_ist = datetime.now(IST)
+
+            with lock:
+                old_breeze = state.get("breeze")
+                state["session_token"] = new_token
+                state["token_synced_date"] = now_ist.strftime("%Y-%m-%d")
+                state["connected"] = False
+                state["breeze"] = None
+                state["subscribed_nse"].clear()
+                state["error"] = None
+                state["session_refresh_msg"] = f"Session token updated ({now_ist.strftime('%H:%M:%S')} IST)"
+
+            if old_breeze is not None:
+                try:
+                    old_breeze.ws_disconnect()
+                except Exception:
+                    pass
+        except Exception as exc:
+            with lock:
+                state["session_refresh_err"] = str(exc)
+                state["session_refresh_msg"] = None
+        finally:
+            with lock:
+                state["session_refreshing"] = False
+
+    threading.Thread(target=refresh_worker, daemon=True).start()
 
 
 def update_depth_from_tick(tick: dict, row: dict):
@@ -226,7 +320,6 @@ def execute_recommended_entries_locked(state: dict, now_ist: datetime) -> bool:
         row = state["live_data"].get(sym, {})
         det = state["rec_details"].get(sym, {})
 
-        # Prefer live WebSocket LTP, fallback to scan LTP
         entry_ltp = float(row.get("LTP") or det.get("LTP") or 0)
         if entry_ltp <= 0:
             continue
@@ -270,13 +363,6 @@ def execute_recommended_entries_locked(state: dict, now_ist: datetime) -> bool:
 
 
 def evaluate_portfolio_lifecycle(lock: threading.Lock, state: dict, now_ist: datetime, master_map: dict):
-    """
-    Handles:
-      1. Daily reset before 09:15 IST (rolls prior day's profit into cumulative_profit and resets today's profit to 0).
-      2. Auto-buying/selling recommended stocks at 09:47 IST (at most ₹10,000 per stock).
-      3. Live SL (-1.5%) and Target (+3.0%) exit triggers -> adds realized P&L immediately to cumulative_profit.
-      4. End-of-day (15:30 IST) settlement of remaining open positions into cumulative_profit.
-    """
     today_str = now_ist.strftime("%Y-%m-%d")
     hm = (now_ist.hour, now_ist.minute)
     changed = False
@@ -306,7 +392,6 @@ def evaluate_portfolio_lifecycle(lock: threading.Lock, state: dict, now_ist: dat
                     "cumulative_profit": pf["cumulative_profit"],
                 })
 
-            # Reset today's positions so Day's Profit starts at ₹0.00
             if hm < MARKET_OPEN or pf["trade_date"] != today_str:
                 pf["positions"] = []
                 pf["trade_date"] = today_str
@@ -565,7 +650,7 @@ def fetch_intraday_history(
         return pd.DataFrame()
 
 
-def start_background_worker(api_key: str, api_secret: str, session_token: str, master_map: dict):
+def start_background_worker(api_key: str, api_secret: str, master_map: dict):
     lock, state = get_shared_store()
     with lock:
         if state.get("worker_running"):
@@ -615,15 +700,40 @@ def start_background_worker(api_key: str, api_secret: str, session_token: str, m
 
     def worker():
         while True:
+            now_ist = datetime.now(IST)
+            today_str = now_ist.strftime("%Y-%m-%d")
+
+            # Auto-refresh session token every weekday at or after 08:55 AM IST
+            if now_ist.weekday() < 5 and (now_ist.hour, now_ist.minute) >= TOKEN_REFRESH_HM:
+                with lock:
+                    already_refreshed = state.get("token_synced_date") == today_str
+                    currently_ref = state.get("session_refreshing", False)
+                if not already_refreshed and not currently_ref:
+                    trigger_session_refresh(lock, state)
+                    time.sleep(1)
+                    continue
+
             with lock:
                 is_connected = state["connected"]
+                is_refreshing = state["session_refreshing"]
+                active_token = state["session_token"]
+
+            if is_refreshing:
+                time.sleep(1)
+                continue
 
             if not is_connected:
+                if not active_token:
+                    with lock:
+                        state["error"] = "No session token. Click 'Refresh Session' above."
+                    time.sleep(3)
+                    continue
+
                 try:
                     with lock:
                         state["status_msg"] = "Connecting to ICICI Breeze..."
                     breeze = BreezeConnect(api_key=api_key)
-                    breeze.generate_session(api_secret=api_secret, session_token=session_token)
+                    breeze.generate_session(api_secret=api_secret, session_token=active_token)
                     breeze.on_ticks = on_ticks
                     breeze.ws_connect()
 
@@ -642,12 +752,9 @@ def start_background_worker(api_key: str, api_secret: str, session_token: str, m
                 except Exception as exc:
                     with lock:
                         state["connected"] = False
-                        state["error"] = f"Connection failed: {exc}. Retrying in 5s..."
+                        state["error"] = f"Connection failed: {exc}"
                     time.sleep(5)
                     continue
-
-            now_ist = datetime.now(IST)
-            today_str = now_ist.strftime("%Y-%m-%d")
 
             with lock:
                 breeze_ref = state["breeze"]
@@ -755,7 +862,7 @@ except Exception as e:
 NIFTY_200_STOCKS = sorted(MASTER_MAP.keys())
 
 lock, state = get_shared_store()
-env_key, env_secret, env_token = get_env_credentials()
+env_key, env_secret, _ = get_env_credentials()
 
 if "watchlist" not in st.session_state:
     st.session_state["watchlist"] = ["RELIANCE", "TCS", "HDFCBANK", "TMPV"]
@@ -764,10 +871,10 @@ if "selected_stock" not in st.session_state or st.session_state["selected_stock"
 if "day_window" not in st.session_state:
     st.session_state["day_window"] = "1D"
 
-if all([env_key, env_secret, env_token]):
-    start_background_worker(env_key, env_secret, env_token, MASTER_MAP)
+if all([env_key, env_secret]):
+    start_background_worker(env_key, env_secret, MASTER_MAP)
 else:
-    st.error("Missing BREEZE_API_KEY, BREEZE_API_SECRET, or BREEZE_SESSION_TOKEN in `.env`.")
+    st.error("Missing BREEZE_API_KEY or BREEZE_API_SECRET in `.env` or `st.secrets`.")
     st.stop()
 
 
@@ -783,8 +890,8 @@ def select_from_wl():
         st.session_state["selected_stock"] = picked
 
 
-# --- Top Header & Nifty 200 Search Bar ---
-top_col1, top_col2, top_col3 = st.columns([2.2, 1.3, 1.5], vertical_alignment="center")
+# --- Top Header, Nifty 200 Search Bar, Watchlist Button, Refresh Session Button & Status ---
+top_col1, top_col2, top_col3, top_col4 = st.columns([2.0, 1.15, 1.05, 1.4], vertical_alignment="center")
 
 with top_col1:
     st.selectbox(
@@ -801,6 +908,10 @@ selected_sym = st.session_state["selected_stock"]
 with lock:
     breeze_inst = state["breeze"]
     is_conn = state["connected"]
+    is_refreshing_session = state["session_refreshing"]
+    refresh_msg = state["session_refresh_msg"]
+    refresh_err = state["session_refresh_err"]
+
 if is_conn and breeze_inst is not None:
     resolve_and_subscribe(breeze_inst, selected_sym, MASTER_MAP, lock, state)
 
@@ -816,19 +927,33 @@ with top_col2:
             st.rerun()
 
 with top_col3:
+    btn_label = "⏳ Refreshing..." if is_refreshing_session else "🔑 Refresh Session"
+    if st.button(btn_label, width="stretch", disabled=is_refreshing_session):
+        trigger_session_refresh(lock, state)
+        st.rerun()
+
+with top_col4:
     now_ist = datetime.now(IST)
     with lock:
         err_msg = state["error"]
         last_tick = state["last_tick_ist"]
         frozen = state["frozen_at_close"]
-    if err_msg:
-        st.warning(f"Reconnecting... ({err_msg[:35]})")
+
+    if is_refreshing_session:
+        st.info("⏳ Auto-login running (TOTP + Email OTP)...")
+    elif err_msg:
+        st.warning(f"Session/Conn: {err_msg[:32]}")
     elif frozen:
         st.info(f"Market Closed • Last Tick: {last_tick or '15:30'} IST")
     elif is_conn:
         st.success(f"● Live ({now_ist.strftime('%H:%M:%S')}) • Tick: {last_tick or 'Syncing'}")
     else:
         st.warning("Connecting to Breeze...")
+
+if refresh_err:
+    st.error(f"Session refresh failed: {refresh_err}")
+elif refresh_msg and not is_refreshing_session:
+    st.toast(refresh_msg, icon="✅")
 
 # --- Top-Level Navigation Tabs: Stock Terminal vs Portfolio ---
 main_tab_stock, main_tab_portfolio = st.tabs(["📈 Stock Terminal", "💼 Portfolio (9:47 Auto-Trade)"])
@@ -1112,12 +1237,10 @@ with main_tab_portfolio:
     cum_profit_base = float(pf_snap.get("cumulative_profit", 0.0))
     past_history = pf_snap.get("history", [])
 
-    # Today's Profit = Realized P&L (SL/Target hit today) + Unrealized P&L (still OPEN today)
     realized_today = sum(p["pnl_rs"] for p in positions if p["status"] != "OPEN")
     unrealized_today = sum(p["pnl_rs"] for p in positions if p["status"] == "OPEN")
     todays_total_profit = round(realized_today + unrealized_today, 2)
 
-    # Cumulative Profit = All settled days + SL/Target exits closed today + live unrealized P&L
     live_cumulative_profit = round(cum_profit_base + unrealized_today, 2)
     total_invested = sum(p["invested"] for p in positions)
     open_count = sum(1 for p in positions if p["status"] == "OPEN")
@@ -1149,7 +1272,6 @@ with main_tab_portfolio:
             "Auto-Entry @ 09:47 IST • Reset @ 09:15 IST",
         )
 
-    # Action controls for manual simulation / testing after hours or resetting today's trades
     btn_col1, btn_col2, btn_col3 = st.columns([1.4, 1.2, 2.4], vertical_alignment="center")
     with btn_col1:
         if st.button(
@@ -1166,7 +1288,6 @@ with main_tab_portfolio:
     with btn_col2:
         if st.button("🔄 Reset Today's Trades", width="stretch", disabled=len(positions) == 0):
             with lock:
-                # Roll back any realized profit from today's cancelled test trades
                 today_realized = sum(p["pnl_rs"] for p in state["portfolio"]["positions"] if p["status"] != "OPEN")
                 state["portfolio"]["cumulative_profit"] = round(
                     state["portfolio"]["cumulative_profit"] - today_realized, 2
@@ -1236,11 +1357,12 @@ with main_tab_portfolio:
         ])
         st.dataframe(hist_table, width="stretch", hide_index=True)
 
-# Auto-refresh while scanning (even after hours) OR during live market hours
+# Auto-refresh while scanning, refreshing session, OR during live market hours
 with lock:
     currently_scanning = state["rec_scanning"]
+    currently_refreshing = state["session_refreshing"]
 
-if currently_scanning:
+if currently_scanning or currently_refreshing:
     time.sleep(1.5)
     st.rerun()
 elif is_market_open_ist(now_ist) and is_conn and not frozen:
