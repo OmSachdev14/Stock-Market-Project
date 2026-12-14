@@ -1,0 +1,6 @@
+streamlit
+breeze-connect
+plotly
+pandas
+pytz
+python-dotenv
