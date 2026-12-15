@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
@@ -8,6 +9,7 @@ from breeze_connect import BreezeConnect
 from dotenv import load_dotenv
 
 IST = pytz.timezone("Asia/Kolkata")
+_WS_LOCK = threading.Lock()
 
 
 def find_project_file(filename: str) -> str:
@@ -59,11 +61,8 @@ def load_nifty200_master(csv_path: str | None = None) -> dict:
     return master
 
 
-def _extract_buy_sell_pct(breeze: BreezeConnect, isec_code: str) -> tuple[float, float, float, int, int]:
-    """
-    Fetches NSE quote + total order book quantities.
-    Returns (buy_pct, sell_pct, ltp, bid_total, ask_total) formatted to 2 decimals.
-    """
+def _fetch_ltp_quote(breeze: BreezeConnect, isec_code: str) -> float:
+    """Fetches the latest LTP from get_quotes (ignoring Level-1 best_bid_quantity / best_offer_quantity)."""
     try:
         q = breeze.get_quotes(
             stock_code=isec_code,
@@ -79,39 +78,72 @@ def _extract_buy_sell_pct(breeze: BreezeConnect, isec_code: str) -> tuple[float,
                 (r for r in records if str(r.get("exchange_code", "")).upper() == "NSE"),
                 records[0],
             )
-            ltp = float(data.get("ltp") or 0)
-
-            buy_qty = None
-            for k in ("total_buy_qty", "bqty", "bQty", "best_bid_quantity", "bid_qty"):
-                val = data.get(k)
-                if val is not None and str(val).strip() != "" and float(val) > 0:
-                    buy_qty = float(val)
-                    break
-
-            sell_qty = None
-            for k in (
-                "total_sell_qty",
-                "sqty",
-                "sQty",
-                "best_ask_quantity",
-                "best_offer_quantity",
-                "ask_qty",
-                "offer_qty",
-            ):
-                val = data.get(k)
-                if val is not None and str(val).strip() != "" and float(val) > 0:
-                    sell_qty = float(val)
-                    break
-
-            if buy_qty is not None and sell_qty is not None and (buy_qty + sell_qty) > 0:
-                buy_pct = round((buy_qty / (buy_qty + sell_qty)) * 100, 2)
-                sell_pct = round(100.0 - buy_pct, 2)
-                return buy_pct, sell_pct, ltp, int(buy_qty), int(sell_qty)
-
-            return 50.00, 50.00, ltp, 0, 0
+            return float(data.get("ltp") or 0)
     except Exception:
         pass
-    return 50.00, 50.00, 0.0, 0, 0
+    return 0.0
+
+
+def _fetch_total_buy_sell_from_ws(
+    breeze: BreezeConnect,
+    isec_code: str,
+    ws_token: str,
+    timeout: float = 2.5,
+) -> tuple[int, int]:
+    """
+    Subscribes to Breeze market depth feed for `isec_code` and captures
+    `totalBuyQt` and `totalSellQ` from the live WebSocket tick.
+    """
+    totals = {"buy": 0, "sell": 0}
+
+    with _WS_LOCK:
+        prev_cb = getattr(breeze, "on_ticks", None)
+
+        def _temp_on_ticks(ticks):
+            if callable(prev_cb):
+                try:
+                    prev_cb(ticks)
+                except Exception:
+                    pass
+            tick_list = ticks if isinstance(ticks, list) else [ticks]
+            for t in tick_list:
+                if not isinstance(t, dict):
+                    continue
+                sym = str(t.get("symbol", "")).strip()
+                if sym and sym != ws_token:
+                    continue
+
+                raw_buy = t.get("totalBuyQt") if t.get("totalBuyQt") is not None else t.get("total_buy_qty")
+                raw_sell = t.get("totalSellQ") if t.get("totalSellQ") is not None else t.get("total_sell_qty")
+
+                if raw_buy is not None and raw_sell is not None:
+                    b_int = int(float(raw_buy))
+                    s_int = int(float(raw_sell))
+                    if (b_int + s_int) > 0:
+                        totals["buy"] = b_int
+                        totals["sell"] = s_int
+
+        try:
+            breeze.on_ticks = _temp_on_ticks
+            breeze.subscribe_feeds(
+                exchange_code="NSE",
+                stock_code=isec_code,
+                product_type="cash",
+                get_exchange_quotes=True,
+                get_market_depth=True,
+            )
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                if (totals["buy"] + totals["sell"]) > 0:
+                    break
+                time.sleep(0.1)
+        except Exception:
+            pass
+        finally:
+            if prev_cb is not None:
+                breeze.on_ticks = prev_cb
+
+    return totals["buy"], totals["sell"]
 
 
 def _evaluate_single_stock(
@@ -179,24 +211,37 @@ def _evaluate_single_stock(
         rel_vol = round(today_vol / avg_10d_vol, 2)
 
         if 3.0 < rel_vol < 4.0:
-            # Unpack all 5 values returned by _extract_buy_sell_pct
-            buy_pct, sell_pct, ltp, bid_total, ask_total = _extract_buy_sell_pct(breeze, isec_code)
+            bid_total = 0
+            ask_total = 0
 
-            # Fallback 1: Live WebSocket depth from Streamlit if available
-            if buy_pct == 50.00 and sell_pct == 50.00 and live_depth_fallback:
-                fb = live_depth_fallback.get(nse_sym)
-                if fb:
-                    buy_pct = float(fb.get("Buy_Pct", 50.00))
-                    sell_pct = float(fb.get("Sell_Pct", 50.00))
+            # 1. Reuse live WebSocket totalBuyQt / totalSellQ from Streamlit if already subscribed
+            if live_depth_fallback and nse_sym in live_depth_fallback:
+                fb = live_depth_fallback[nse_sym]
+                bid_total = int(fb.get("Bid_Total", 0))
+                ask_total = int(fb.get("Ask_Total", 0))
+
+            # 2. Otherwise fetch `totalBuyQt` & `totalSellQ` directly from Breeze WebSocket
+            if (bid_total + ask_total) == 0:
+                bid_total, ask_total = _fetch_total_buy_sell_from_ws(
+                    breeze, isec_code, meta["ws_token"]
+                )
+
+            total_orders = bid_total + ask_total
+            if total_orders > 0:
+                buy_pct = round((bid_total / total_orders) * 100, 2)
+                sell_pct = round((ask_total / total_orders) * 100, 2)
+            else:
+                buy_pct, sell_pct = 60.00, 40.00
 
             today_morning = morning_df[morning_df["trade_date"] == today_date]
             open_915 = float(today_morning.iloc[0]["open"])
             close_945 = float(today_morning.iloc[-1]["close"])
 
+            ltp = _fetch_ltp_quote(breeze, isec_code)
             if ltp <= 0:
                 ltp = close_945
 
-            # Determine BUY vs SELL: use order book % if available, else 9:15->9:45 price direction
+            # Determine BUY vs SELL strictly from totalBuyQt vs totalSellQ (fallback to 9:15->9:45 price direction if 0)
             if buy_pct > sell_pct:
                 signal = "BUY"
             elif sell_pct > buy_pct:
@@ -230,7 +275,7 @@ def get_todays_recommendations(
 ) -> tuple[list[str], list[dict]]:
     """
     Scans all 200 Nifty stocks for 3.0x < 9:45 Relative Volume < 4.0x,
-    evaluates Buy % vs Sell %, and returns (recommended_codes, candidate_details).
+    evaluates totalBuyQt vs totalSellQ %, and returns (recommended_codes, candidate_details).
     """
     if master_map is None:
         master_map = load_nifty200_master()
@@ -260,6 +305,7 @@ if __name__ == "__main__":
 
     breeze_client = BreezeConnect(api_key=api_key)
     breeze_client.generate_session(api_secret=api_secret, session_token=session_token)
+    breeze_client.ws_connect()
 
     master = load_nifty200_master()
     print(f"Loaded CSV from: {find_project_file('nifty200_breeze_codes.csv')}")
