@@ -231,7 +231,7 @@ def _evaluate_single_stock(
                 buy_pct = round((bid_total / total_orders) * 100, 2)
                 sell_pct = round((ask_total / total_orders) * 100, 2)
             else:
-                buy_pct, sell_pct = 60.00, 40.00
+                buy_pct, sell_pct = 50.00, 50.00
 
             today_morning = morning_df[morning_df["trade_date"] == today_date]
             open_915 = float(today_morning.iloc[0]["open"])
