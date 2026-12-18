@@ -186,7 +186,6 @@ def trigger_session_refresh(lock: threading.Lock, state: dict):
 
     def refresh_worker():
         try:
-            # Mirror Streamlit Cloud secrets into os.environ so refresh_breeze_session() can read them
             for k in (
                 "BREEZE_API_KEY",
                 "BREEZE_API_SECRET",
@@ -236,7 +235,11 @@ def trigger_session_refresh(lock: threading.Lock, state: dict):
 
 
 def update_depth_from_tick(tick: dict, row: dict):
-    """Parses Breeze Level-2 market depth packets and total_buy_qty / total_sell_qty."""
+    """
+    Parses Breeze Level-2 market depth ladder for display, and strictly captures
+    `totalBuyQt` / `totalSellQ` (or `total_buy_qty` / `total_sell_qty`) matching
+    the working test script — without falling back to the top-5 depth sum.
+    """
     raw_depth = tick.get("depth")
     parsed_levels = []
 
@@ -257,32 +260,17 @@ def update_depth_from_tick(tick: dict, row: dict):
         if parsed_levels:
             row["Depth"] = parsed_levels
 
-    b_tot = None
-    for k in ("total_buy_qty", "tBuyQty", "bQty", "bqty", "buy_qty"):
-        if tick.get(k) is not None and str(tick.get(k)).strip() != "":
-            val = int(float(tick[k]))
-            if val > 0:
-                b_tot = val
-                break
+    raw_buy = tick.get("totalBuyQt") if tick.get("totalBuyQt") is not None else tick.get("total_buy_qty")
+    raw_sell = tick.get("totalSellQ") if tick.get("totalSellQ") is not None else tick.get("total_sell_qty")
 
-    s_tot = None
-    for k in ("total_sell_qty", "tSellQty", "sQty", "sqty", "sell_qty"):
-        if tick.get(k) is not None and str(tick.get(k)).strip() != "":
-            val = int(float(tick[k]))
-            if val > 0:
-                s_tot = val
-                break
-
-    if (b_tot is None or s_tot is None) and parsed_levels:
-        b_tot = sum(x["bid_qty"] for x in parsed_levels)
-        s_tot = sum(x["ask_qty"] for x in parsed_levels)
-
-    if b_tot is not None and s_tot is not None and (b_tot + s_tot) > 0:
-        row["Bid_Total"] = b_tot
-        row["Ask_Total"] = s_tot
-        bp = round((b_tot / (b_tot + s_tot)) * 100, 2)
-        row["Buy_Pct"] = bp
-        row["Sell_Pct"] = round(100.0 - bp, 2)
+    if raw_buy is not None and raw_sell is not None:
+        b_tot = int(float(raw_buy))
+        s_tot = int(float(raw_sell))
+        if (b_tot + s_tot) > 0:
+            row["Bid_Total"] = b_tot
+            row["Ask_Total"] = s_tot
+            row["Buy_Pct"] = round((b_tot / (b_tot + s_tot)) * 100, 2)
+            row["Sell_Pct"] = round((s_tot / (b_tot + s_tot)) * 100, 2)
 
 
 def recalculate_percentages(row: dict, now_ist: datetime):
